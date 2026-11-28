@@ -1,0 +1,2 @@
+-keep class com.mod.oppohealth.musicblacklist.MainHook { *; }
+-keep class org.luckypray.dexkit.** { *; }
