@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">OPPO健康音乐控制去黑名单</string>
-    <string name="xposed_description">清除 OPPO 健康手表音乐控制黑名单（基于 DexKit 动态定位，支持 App 版本更新自动适配）</string>
+    <string name="xposed_description">清除 OPPO 健康手表音乐控制黑名单，并修复无标题音乐控件不推送到手表的问题（DexKit 动态适配）</string>
 </resources>

@@ -9,6 +9,9 @@
 2. **双保险清除黑名单**：
    - Hook 构造方法：在 R8 水平类合并场景下，通过校验集合内是否包含默认黑名单包名（如 `tv.danmaku.bili`、`com.duowan.kiwi` 等）精准识别黑名单实例，不依赖易变的 `classId`（如当前版本的 `12`），并将其清空。
    - Hook 云端配置解析方法：直接拦截返回，防止异步下发的新黑名单重新写入。
+3. **修复无标题/空元数据音乐控件不推送**：
+   - 通过 DexKit 定位 `isEmptyMetadata(MediaMetadata)`，强制返回 `false`，避免空元数据导致不回复手表、清空播放状态或丢弃回调。
+   - 通过 DexKit 定位 `createPlayInfo(MediaMetadata, packageName, appName, ...)`，当标题为空时自动以应用名称（兜底包名）作为标题填充，确保手表正常展示音乐控制卡片。
 
 ## 编译与使用
 1. 用 Android Studio 打开本项目，或在命令行执行 `./gradlew assembleRelease`（或 `assembleDebug`）。

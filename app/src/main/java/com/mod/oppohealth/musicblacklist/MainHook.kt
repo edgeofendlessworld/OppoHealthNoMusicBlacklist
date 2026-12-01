@@ -1,5 +1,6 @@
 package com.mod.oppohealth.musicblacklist
 
+import android.media.MediaMetadata
 import android.util.ArraySet
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -17,6 +18,7 @@ class MainHook : IXposedHookLoadPackage {
     companion object {
         private const val TAG = "[OppoHealthNoMusicBlacklist]"
         private const val CACHE_FILE_NAME = "oppo_health_mcs_blacklist_hook.properties"
+        private const val CACHE_SCHEMA_VERSION = "2"
 
         private val TARGET_PACKAGES = setOf(
             "com.heytap.health",
@@ -39,11 +41,19 @@ class MainHook : IXposedHookLoadPackage {
         )
     }
 
-    private data class HookTarget(
+    private data class MethodSignature(
         val className: String,
-        val parseConfigMethodName: String,
-        val blacklistFieldName: String,
-        val initParamTypes: List<String>
+        val methodName: String,
+        val paramTypes: List<String>
+    )
+
+    private data class HookTarget(
+        val blacklistClassName: String?,
+        val parseConfigMethodName: String?,
+        val blacklistFieldName: String?,
+        val initParamTypes: List<String>,
+        val isEmptyMetadataMethod: MethodSignature?,
+        val createPlayInfoMethod: MethodSignature?
     )
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -52,7 +62,7 @@ class MainHook : IXposedHookLoadPackage {
         try {
             val target = resolveOrLoadTarget(lpparam)
             if (target == null) {
-                log("未能定位到 MCS_Blacklist 目标类，跳过 Hook (process=${lpparam.processName})")
+                log("未能定位到任何目标方法，跳过 Hook (process=${lpparam.processName})")
                 return
             }
             applyHooks(lpparam.classLoader, target)
@@ -64,7 +74,7 @@ class MainHook : IXposedHookLoadPackage {
     private fun resolveOrLoadTarget(lpparam: XC_LoadPackage.LoadPackageParam): HookTarget? {
         val apkPath = lpparam.appInfo?.sourceDir ?: return null
         val apkFile = File(apkPath)
-        val apkSignature = "${apkFile.length()}_${apkFile.lastModified()}"
+        val apkSignature = "${apkFile.length()}_${apkFile.lastModified()}_v$CACHE_SCHEMA_VERSION"
         val cacheFile = File(File(lpparam.appInfo.dataDir, "cache"), CACHE_FILE_NAME)
 
         loadFromCache(cacheFile, apkSignature)?.let { cached ->
@@ -81,7 +91,7 @@ class MainHook : IXposedHookLoadPackage {
     private fun resolveWithDexKit(apkPath: String): HookTarget? {
         System.loadLibrary("dexkit")
         DexKitBridge.create(apkPath).use { bridge ->
-            // 1. 通过稳定日志/JSON 关键字定位 parseConfigStr(String) 方法
+            // 1. 定位 MCS_Blacklist 类、配置解析方法、黑名单集合字段及构造方法
             val parseMethod = bridge.findMethod {
                 matcher {
                     usingStrings("MCS_Blacklist", "packageName")
@@ -96,101 +106,191 @@ class MainHook : IXposedHookLoadPackage {
                 }
             }.firstOrNull()
 
-            if (parseMethod == null) {
-                log("DexKit 未找到 MCS_Blacklist 配置解析方法")
-                return null
+            var blacklistClassName: String? = null
+            var parseMethodName: String? = null
+            var blacklistFieldName: String? = null
+            var initParamTypes: List<String> = emptyList()
+
+            if (parseMethod != null) {
+                val cls = parseMethod.declaredClassName
+                val fieldData = parseMethod.usingFields
+                    .map { it.field }
+                    .firstOrNull { field ->
+                        field.declaredClassName == cls &&
+                            field.typeName in setOf(
+                                "android.util.ArraySet",
+                                "java.lang.Object",
+                                "java.util.HashSet",
+                                "java.util.Set"
+                            )
+                    }
+                if (fieldData != null) {
+                    blacklistClassName = cls
+                    parseMethodName = parseMethod.methodName
+                    blacklistFieldName = fieldData.fieldName
+
+                    val initMethod = bridge.findMethod {
+                        matcher {
+                            declaredClass = cls
+                            name = "<init>"
+                            usingStrings("sp_music_transfer")
+                        }
+                    }.firstOrNull() ?: bridge.findMethod {
+                        matcher {
+                            declaredClass = cls
+                            name = "<init>"
+                            usingStrings("tv.danmaku.bili")
+                        }
+                    }.firstOrNull()
+                    initParamTypes = initMethod?.paramTypeNames ?: emptyList()
+                }
             }
 
-            val className = parseMethod.declaredClassName
-            val parseMethodName = parseMethod.methodName
-
-            // 2. 从 parseConfigStr 方法访问的字段中定位黑名单集合字段（当前版本为 rb0.f.j: Object）
-            val fieldData = parseMethod.usingFields
-                .map { it.field }
-                .firstOrNull { field ->
-                    field.declaredClassName == className &&
-                        field.typeName in setOf(
-                            "android.util.ArraySet",
-                            "java.lang.Object",
-                            "java.util.HashSet",
-                            "java.util.Set"
-                        )
+            // 2. 定位 isEmptyMetadata(MediaMetadata): Boolean（当前版本为 music.control.e.c）
+            val isEmptyMethod = bridge.findMethod {
+                matcher {
+                    usingStrings(
+                        "android.media.metadata.TITLE",
+                        "android.media.metadata.ARTIST",
+                        "android.media.metadata.ALBUM"
+                    )
+                    paramTypes("android.media.MediaMetadata")
+                    returnType("boolean")
                 }
-
-            if (fieldData == null) {
-                log("DexKit 未找到黑名单集合字段 (class=$className, method=$parseMethodName)")
-                return null
+            }.firstOrNull()?.let {
+                MethodSignature(it.declaredClassName, it.methodName, it.paramTypeNames)
             }
 
-            // 3. 在同一类中查找初始化黑名单的构造方法（兼容 R8 合并的 <init>(int) 和未合并的 <init>()）
-            val initMethod = bridge.findMethod {
+            // 3. 定位 createPlayInfo(MediaMetadata, packageName, appName, ...)（当前版本为 music.control.z.c）
+            val createPlayInfoMethod = bridge.findMethod {
                 matcher {
-                    declaredClass = className
-                    name = "<init>"
-                    usingStrings("sp_music_transfer")
+                    usingStrings(
+                        "MCS_SendPresenter",
+                        "createPlayInfo duration: ",
+                        "android.media.metadata.TITLE"
+                    )
                 }
-            }.firstOrNull() ?: bridge.findMethod {
-                matcher {
-                    declaredClass = className
-                    name = "<init>"
-                    usingStrings("tv.danmaku.bili")
-                }
-            }.firstOrNull()
+            }.firstOrNull { method ->
+                val params = method.paramTypeNames
+                params.size >= 3 &&
+                    params[0] == "android.media.MediaMetadata" &&
+                    params[1] == "java.lang.String" &&
+                    params[2] == "java.lang.String"
+            }?.let {
+                MethodSignature(it.declaredClassName, it.methodName, it.paramTypeNames)
+            }
 
-            val initParamTypes = initMethod?.paramTypeNames ?: emptyList()
+            if (blacklistClassName == null && isEmptyMethod == null && createPlayInfoMethod == null) {
+                return null
+            }
 
             return HookTarget(
-                className = className,
+                blacklistClassName = blacklistClassName,
                 parseConfigMethodName = parseMethodName,
-                blacklistFieldName = fieldData.fieldName,
-                initParamTypes = initParamTypes
+                blacklistFieldName = blacklistFieldName,
+                initParamTypes = initParamTypes,
+                isEmptyMetadataMethod = isEmptyMethod,
+                createPlayInfoMethod = createPlayInfoMethod
             )
         }
     }
 
     private fun applyHooks(classLoader: ClassLoader, target: HookTarget) {
-        val targetClass = XposedHelpers.findClass(target.className, classLoader)
+        // === 功能 1：清除音乐传输黑名单 ===
+        if (target.blacklistClassName != null &&
+            target.parseConfigMethodName != null &&
+            target.blacklistFieldName != null
+        ) {
+            val targetClass = XposedHelpers.findClass(target.blacklistClassName, classLoader)
 
-        // Hook 1: 拦截构造方法，在黑名单实例创建后直接替换为永远为空的集合
-        val paramClasses = target.initParamTypes.map { resolveJavaType(it, classLoader) }.toTypedArray()
-        val hookArgs = arrayOf<Any>(*paramClasses, object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val instance = param.thisObject ?: return
-                val currentValue = XposedHelpers.getObjectField(instance, target.blacklistFieldName)
-                if (isMusicBlacklistSet(currentValue, target.initParamTypes.isEmpty())) {
-                    clearBlacklistSet(instance, target.blacklistFieldName, currentValue)
+            val paramClasses = target.initParamTypes.map { resolveJavaType(it, classLoader) }.toTypedArray()
+            val hookArgs = arrayOf<Any>(*paramClasses, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val instance = param.thisObject ?: return
+                    val currentValue = XposedHelpers.getObjectField(instance, target.blacklistFieldName)
+                    if (isMusicBlacklistSet(currentValue, target.initParamTypes.isEmpty())) {
+                        clearBlacklistSet(instance, target.blacklistFieldName, currentValue)
+                    }
                 }
-            }
-        })
-        XposedHelpers.findAndHookConstructor(targetClass, *hookArgs)
+            })
+            XposedHelpers.findAndHookConstructor(targetClass, *hookArgs)
 
-        // Hook 2: 拦截云端配置解析方法，防止异步网络请求回填黑名单
-        XposedHelpers.findAndHookMethod(
-            targetClass,
-            target.parseConfigMethodName,
-            String::class.java,
-            object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val instance = param.thisObject
-                    if (instance != null) {
-                        val currentValue = XposedHelpers.getObjectField(instance, target.blacklistFieldName)
-                        if (currentValue is MutableSet<*> && currentValue.isNotEmpty()) {
-                            clearBlacklistSet(instance, target.blacklistFieldName, currentValue)
+            XposedHelpers.findAndHookMethod(
+                targetClass,
+                target.parseConfigMethodName,
+                String::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val instance = param.thisObject
+                        if (instance != null) {
+                            val currentValue = XposedHelpers.getObjectField(instance, target.blacklistFieldName)
+                            if (currentValue is MutableSet<*> && currentValue.isNotEmpty()) {
+                                clearBlacklistSet(instance, target.blacklistFieldName, currentValue)
+                            }
+                        }
+                        param.result = null
+                    }
+                }
+            )
+            log("黑名单 Hook 安装完成: ${target.blacklistClassName}#<init>(${target.initParamTypes.joinToString()}) & ${target.parseConfigMethodName}(String)")
+        }
+
+        // === 功能 2：允许无标题/空元数据音乐控件推送到手表 ===
+        target.isEmptyMetadataMethod?.let { sig ->
+            val cls = XposedHelpers.findClass(sig.className, classLoader)
+            val paramClasses = sig.paramTypes.map { resolveJavaType(it, classLoader) }.toTypedArray()
+            XposedHelpers.findAndHookMethod(
+                cls,
+                sig.methodName,
+                *paramClasses,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        // 不再因 TITLE/ARTIST/ALBUM 为空而拦截音乐控制推送或清空播放状态
+                        param.result = false
+                    }
+                }
+            )
+            log("空元数据放行 Hook 安装完成: ${sig.className}#${sig.methodName}(${sig.paramTypes.joinToString()})")
+        }
+
+        target.createPlayInfoMethod?.let { sig ->
+            val cls = XposedHelpers.findClass(sig.className, classLoader)
+            val paramClasses = sig.paramTypes.map { resolveJavaType(it, classLoader) }.toTypedArray()
+            XposedHelpers.findAndHookMethod(
+                cls,
+                sig.methodName,
+                *paramClasses,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val metadata = param.args[0] as? MediaMetadata
+                        val title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                        if (title.isNullOrBlank()) {
+                            val packageName = (param.args[1] as? String).orEmpty()
+                            val appName = (param.args[2] as? String).orEmpty()
+                            val fallbackTitle = appName.ifBlank { packageName.ifBlank { "未知媒体" } }
+
+                            val builder = if (metadata != null) {
+                                MediaMetadata.Builder(metadata)
+                            } else {
+                                MediaMetadata.Builder()
+                            }
+                            builder.putString(MediaMetadata.METADATA_KEY_TITLE, fallbackTitle)
+                            val artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                            if (artist.isNullOrEmpty()) {
+                                builder.putString(MediaMetadata.METADATA_KEY_ARTIST, " ")
+                            }
+                            param.args[0] = builder.build()
                         }
                     }
-                    // 直接跳过服务端黑名单解析
-                    param.result = null
                 }
-            }
-        )
-
-        log("Hook 安装完成: ${target.className}#<init>(${target.initParamTypes.joinToString()}) & ${target.parseConfigMethodName}(String)")
+            )
+            log("无标题兜底 Hook 安装完成: ${sig.className}#${sig.methodName}(${sig.paramTypes.joinToString()})")
+        }
     }
 
     private fun isMusicBlacklistSet(value: Any?, isNoArgConstructor: Boolean): Boolean {
         if (value !is MutableSet<*>) return false
         if (value.isEmpty()) return false
-        // 如果是无参构造（未被 R8 合并），直接匹配；如果是带参合并构造，校验是否包含已知默认黑名单包名
         return isNoArgConstructor || value.any { it is String && it in KNOWN_DEFAULT_BLACKLIST }
     }
 
@@ -222,18 +322,34 @@ class MainHook : IXposedHookLoadPackage {
         else -> XposedHelpers.findClass(typeName, classLoader)
     }
 
+    private fun encodeMethod(sig: MethodSignature?): String {
+        if (sig == null) return ""
+        return "${sig.className}|${sig.methodName}|${sig.paramTypes.joinToString(",")}"
+    }
+
+    private fun decodeMethod(raw: String?): MethodSignature? {
+        if (raw.isNullOrBlank()) return null
+        val parts = raw.split("|")
+        if (parts.size < 2) return null
+        val params = if (parts.size >= 3 && parts[2].isNotBlank()) parts[2].split(",") else emptyList()
+        return MethodSignature(parts[0], parts[1], params)
+    }
+
     private fun loadFromCache(cacheFile: File, apkSignature: String): HookTarget? {
         if (!cacheFile.isFile) return null
         return try {
             val props = Properties()
             FileInputStream(cacheFile).use { props.load(it) }
             if (props.getProperty("apkSignature") != apkSignature) return null
-            val className = props.getProperty("className") ?: return null
-            val parseMethod = props.getProperty("parseConfigMethodName") ?: return null
-            val fieldName = props.getProperty("blacklistFieldName") ?: return null
+            val blacklistClass = props.getProperty("blacklistClassName")?.ifBlank { null }
+            val parseMethod = props.getProperty("parseConfigMethodName")?.ifBlank { null }
+            val fieldName = props.getProperty("blacklistFieldName")?.ifBlank { null }
             val paramsRaw = props.getProperty("initParamTypes").orEmpty()
             val params = if (paramsRaw.isBlank()) emptyList() else paramsRaw.split(",")
-            HookTarget(className, parseMethod, fieldName, params)
+            val isEmptySig = decodeMethod(props.getProperty("isEmptyMetadataMethod"))
+            val createPlayInfoSig = decodeMethod(props.getProperty("createPlayInfoMethod"))
+            if (blacklistClass == null && isEmptySig == null && createPlayInfoSig == null) return null
+            HookTarget(blacklistClass, parseMethod, fieldName, params, isEmptySig, createPlayInfoSig)
         } catch (_: Throwable) {
             null
         }
@@ -244,12 +360,14 @@ class MainHook : IXposedHookLoadPackage {
             cacheFile.parentFile?.mkdirs()
             val props = Properties().apply {
                 setProperty("apkSignature", apkSignature)
-                setProperty("className", target.className)
-                setProperty("parseConfigMethodName", target.parseConfigMethodName)
-                setProperty("blacklistFieldName", target.blacklistFieldName)
+                setProperty("blacklistClassName", target.blacklistClassName.orEmpty())
+                setProperty("parseConfigMethodName", target.parseConfigMethodName.orEmpty())
+                setProperty("blacklistFieldName", target.blacklistFieldName.orEmpty())
                 setProperty("initParamTypes", target.initParamTypes.joinToString(","))
+                setProperty("isEmptyMetadataMethod", encodeMethod(target.isEmptyMetadataMethod))
+                setProperty("createPlayInfoMethod", encodeMethod(target.createPlayInfoMethod))
             }
-            FileOutputStream(cacheFile).use { props.store(it, "MCS_Blacklist DexKit cache") }
+            FileOutputStream(cacheFile).use { props.store(it, "MCS_Blacklist & Metadata DexKit cache") }
         } catch (t: Throwable) {
             log("写入缓存失败（不影响本次生效）: ${t.message}")
         }
